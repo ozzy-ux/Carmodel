@@ -8,6 +8,7 @@ import {
   BODY_STYLE_SPECS,
   type BodyStyle,
 } from './carMath';
+import { evaluateBodyStation, getGreenhouseLayout } from './carBodyProfile';
 
 test('normalizeCarConfig clamps extreme stance and steering values', () => {
   const safe = normalizeCarConfig({
@@ -53,6 +54,34 @@ test('computeCarDimensions keeps fender arch larger than loaded tire radius', ()
     assert.ok(dims.roofY > dims.beltlineY);
     assert.ok(dims.beltlineY > dims.rockerY);
     assert.ok(dims.cabinWidth < dims.lowerBodyWidth);
+  }
+});
+
+test('body envelope keeps fender mass above the arches and a usable nose height', () => {
+  const wheelDims = computeWheelDimensions(DEFAULT_WHEEL_CONFIG);
+  for (const style of Object.keys(BODY_STYLE_SPECS) as BodyStyle[]) {
+    const carCfg = { ...DEFAULT_CAR_CONFIG, bodyStyle: style };
+    const dims = computeCarDimensions(carCfg, wheelDims);
+    const archTopY = dims.archCenterY + dims.archRadius;
+    assert.ok(dims.beltlineY >= archTopY + 0.13);
+    assert.ok(dims.noseY < dims.beltlineY - 0.08);
+    assert.ok(dims.noseY > dims.rockerY + 0.3);
+    assert.ok(dims.tailY <= dims.beltlineY + 0.02);
+    assert.ok(dims.totalLength / dims.lowerBodyWidth > 2.05);
+    assert.ok(dims.lowerBodyWidth > wheelDims.width + DEFAULT_CAR_CONFIG.trackWidthM);
+
+    const frontArch = evaluateBodyStation(dims.frontAxleZ, dims, carCfg);
+    const rearArch = evaluateBodyStation(dims.rearAxleZ, dims, carCfg);
+    assert.ok(frontArch.shoulderTopY >= frontArch.archFloorY + 0.12);
+    assert.ok(rearArch.shoulderTopY >= rearArch.archFloorY + 0.12);
+
+    const nose = evaluateBodyStation(dims.frontAxleZ + dims.spec.frontOverhang, dims, carCfg);
+    assert.ok(Math.abs(nose.centerTopY - dims.noseY) < 0.05);
+
+    const cabin = getGreenhouseLayout(dims, carCfg, dims.beltlineY);
+    const cowl = evaluateBodyStation(cabin.frontBaseZ, dims, carCfg);
+    assert.ok(cabin.waistHalfW > cowl.halfW * 0.9);
+    assert.ok(cabin.waistHalfW < cowl.halfW);
   }
 });
 
