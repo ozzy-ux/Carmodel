@@ -8,6 +8,13 @@ import {
   type WheelPlacement,
 } from '../utils/carMath';
 import {
+  clamp01,
+  evaluateBodyStation,
+  generateCarStations,
+  getGreenhouseLayout,
+  smoothstep,
+} from '../utils/carBodyProfile';
+import {
   computeWheelDimensions,
   type WheelConfig,
 } from '../utils/wheelMath';
@@ -30,20 +37,6 @@ export interface CarAssemblyRefs {
   applySteerDeg: (steerDeg: number, wheelConfig: WheelConfig, carConfig: CarConfig) => void;
   setSpinAngle: (spinAngle: number) => void;
   dispose: () => void;
-}
-
-function clamp01(v: number): number {
-  return Math.max(0, Math.min(1, v));
-}
-
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = clamp01((x - edge0) / (edge1 - edge0));
-  return t * t * (3 - 2 * t);
-}
-
-function gauss(x: number, center: number, sigma: number): number {
-  const d = (x - center) / sigma;
-  return Math.exp(-d * d);
 }
 
 /**
@@ -226,26 +219,30 @@ function buildLoftWithQuadCaps(
       pairs.push([ring[half - k].clone(), ring[half + k].clone()]);
     }
 
-    // Build 5-column horizontal rows across the bumper width curving convexly from center nose to corners!
+    // 9-column rows follow a rounded bumper plan so the nose and tail are not flat slabs.
     const rows: THREE.Vector3[][] = [];
     const totalRows = pairs.length;
     const centerBaseZ = ring[half].z;
+    const colFracs = [-1, -0.78, -0.52, -0.26, 0, 0.26, 0.52, 0.78, 1];
     for (let r = 0; r < totalRows; r++) {
       const [pL, pR] = pairs[r];
       const vFrac = r / Math.max(1, totalRows - 1);
       const bow = Math.sin(vFrac * Math.PI) * bulgeZ;
       const sideBaseZ = (pL.z + pR.z) * 0.5;
-      const zC = centerBaseZ + bow;
-      const zMid = THREE.MathUtils.lerp(centerBaseZ, sideBaseZ, 0.26) + bow * 0.88;
       const yRow = (pL.y + pR.y) * 0.5;
-      const pCL = new THREE.Vector3(pL.x * 0.44, yRow, zMid);
-      const pC = new THREE.Vector3(0, yRow, zC);
-      const pCR = new THREE.Vector3(pR.x * 0.44, yRow, zMid);
-      rows.push([pL, pCL, pC, pCR, pR]);
+      const halfSpan = Math.max(Math.abs(pL.x), Math.abs(pR.x));
+      const row: THREE.Vector3[] = [];
+      for (const xf of colFracs) {
+        const edge = Math.abs(xf);
+        const z = THREE.MathUtils.lerp(centerBaseZ, sideBaseZ, Math.pow(edge, 1.35)) + bow * (1 - edge * edge);
+        const x = xf < 0 ? pL.x * edge : xf > 0 ? pR.x * edge : 0;
+        row.push(new THREE.Vector3(halfSpan < 1e-6 ? 0 : x, yRow, z));
+      }
+      rows.push(row);
     }
 
     for (let r = 0; r < totalRows - 1; r++) {
-      for (let c = 0; c < 4; c++) {
+      for (let c = 0; c < colFracs.length - 1; c++) {
         const lt = rows[r][c];
         const rt = rows[r][c + 1];
         const lb = rows[r + 1][c];
@@ -356,208 +353,6 @@ function buildSweptRibbon(
 }
 
 /**
- * Generates dense Z stations from rearZ to frontZ, clustering cleanly around
- * the circular wheel arches and bumper corners.
- */
-function generateCarStations(
-  rearZ: number,
-  frontZ: number,
-  rearAxleZ: number,
-  frontAxleZ: number,
-  archRadius: number
-): number[] {
-  const zSet = new Set<number>();
-  const add = (z: number) => zSet.add(Math.round(Math.max(rearZ, Math.min(frontZ, z)) * 1000) / 1000);
-
-  const baseSteps = 26;
-  for (let i = 0; i <= baseSteps; i++) {
-    add(rearZ + (frontZ - rearZ) * (i / baseSteps));
-  }
-
-  // Crisp bumper shoulder & tail transitions
-  for (const offset of [0.035, 0.08, 0.16, 0.28]) {
-    add(frontZ - offset);
-    add(rearZ + offset);
-  }
-
-  // Circular wheel arch clusters
-  const archSamples = 18;
-  for (const axleZ of [rearAxleZ, frontAxleZ]) {
-    for (let i = 0; i <= archSamples; i++) {
-      const a = Math.PI * (i / archSamples);
-      add(axleZ + Math.cos(a) * (archRadius * 1.01));
-    }
-  }
-
-  return Array.from(zSet).sort((a, b) => a - b);
-}
-
-function getArchCutoutY(
-  z: number,
-  dims: CarDimensions
-): { y: number; inArch: number } {
-  let maxCut = dims.rockerY;
-  let inArch = 0;
-  const r = dims.archRadius;
-
-  for (const axleZ of [dims.rearAxleZ, dims.frontAxleZ]) {
-    const dz = Math.abs(z - axleZ);
-    if (dz < r) {
-      const archY = dims.archCenterY + Math.sqrt(Math.max(0, r * r - dz * dz));
-      if (archY > maxCut) maxCut = archY;
-      const fade = smoothstep(r, r - 0.03, dz);
-      if (fade > inArch) inArch = fade;
-    }
-  }
-  return { y: maxCut, inArch };
-}
-
-function evaluateBodyStation(
-  z: number,
-  dims: CarDimensions,
-  carConfig: CarConfig
-) {
-  const { frontAxleZ, rearAxleZ, spec, archCenterY, archRadius, rockerY } = dims;
-  const frontZ = frontAxleZ + spec.frontOverhang;
-  const rearZ = rearAxleZ - spec.rearOverhang;
-  const span = frontAxleZ - rearAxleZ;
-
-  const archTopY = archCenterY + archRadius;
-  const cowlZ = rearAxleZ + span * spec.cabinEndRatio + 0.16;
-  const deckStartZ = rearAxleZ + span * spec.cabinStartRatio - 0.04;
-
-  const beltY = Math.max(dims.beltlineY, archTopY + 0.055);
-  const rearCrownY = Math.max(dims.tailY, archTopY + 0.088);
-  const frontNoseTipY = Math.max(rockerY + 0.34, spec.noseHeight * 0.80 + rockerY * 0.42);
-  const rearTailTipY = rearCrownY - 0.015;
-
-  const isMuscle = carConfig.bodyStyle === 'muscle';
-  const isTouring = carConfig.bodyStyle === 'touring';
-
-  // Plan-view body width: starts tapering cleanly IN FRONT of / BEHIND the wheel arches!
-  const baseHalfW = dims.lowerBodyWidth * 0.5 + dims.flareOutM * 0.08;
-  const frontSwell = gauss(z, frontAxleZ, 0.46) * (0.044 + dims.flareOutM * 0.62);
-  const rearSwell = gauss(z, rearAxleZ, 0.50) * (0.062 + dims.flareOutM * 0.85);
-  const waistPinch = gauss(z, (rearAxleZ + frontAxleZ) * 0.5 + 0.04, 0.46) * 0.036;
-
-  // Keep full width across BOTH wheel arches so flares merge 100% seamlessly into the body!
-  const frontTaper =
-    Math.pow(smoothstep(frontAxleZ + archRadius * 0.90, frontZ, z), 1.35) *
-    (isMuscle ? 0.075 : 0.105);
-  const rearTaper =
-    Math.pow(smoothstep(rearAxleZ - archRadius * 0.88, rearZ, z), 1.35) *
-    (isTouring ? 0.065 : 0.09);
-
-  const halfW = Math.max(0.54, baseHalfW + frontSwell + rearSwell - waistPinch) * (1 - frontTaper - rearTaper);
-
-  // Longitudinal top shoulder line — smooth sporty GT curve without steep front plunge
-  let shoulderTopY: number;
-  if (z >= cowlZ) {
-    const u = clamp01((z - cowlZ) / Math.max(0.05, frontZ - cowlZ));
-    const easeDrop = Math.pow(u, isMuscle ? 2.2 : 1.55);
-    const fenderBump = gauss(z, frontAxleZ, 0.44) * (isMuscle ? 0.02 : 0.032);
-    shoulderTopY = THREE.MathUtils.lerp(beltY, frontNoseTipY, easeDrop) + fenderBump * (1 - u * 0.78);
-  } else if (z <= deckStartZ) {
-    const u = clamp01((deckStartZ - z) / Math.max(0.05, deckStartZ - rearZ));
-    const haunch = gauss(z, rearAxleZ, 0.46) * 0.034;
-    const ducktail = smoothstep(0.62, 0.96, u) * (isTouring ? 0.022 : 0.05);
-    shoulderTopY = THREE.MathUtils.lerp(beltY + 0.02, rearTailTipY, u * 0.4) + haunch + ducktail;
-  } else {
-    const u = clamp01((z - deckStartZ) / Math.max(0.05, cowlZ - deckStartZ));
-    shoulderTopY = THREE.MathUtils.lerp(beltY + 0.022, beltY, u);
-  }
-
-  const archCut = getArchCutoutY(z, dims);
-  const minClearTop = archCut.y + 0.056;
-  shoulderTopY = Math.max(shoulderTopY, minClearTop);
-
-  // Sculpted hood ridge (clean subtle recessed center on GT/touring, proud power dome on muscle)
-  let ridgeOffset = 0.012;
-  let centerOffset = 0.018;
-  if (z > cowlZ - 0.08) {
-    const mask = smoothstep(cowlZ - 0.08, cowlZ + 0.22, z) * (1 - smoothstep(frontZ - 0.14, frontZ, z));
-    if (isMuscle) {
-      ridgeOffset = 0.015 * mask + 0.008;
-      centerOffset = 0.044 * mask + 0.012;
-    } else {
-      ridgeOffset = -0.010 * mask + 0.006;
-      centerOffset = -0.024 * mask + 0.006;
-    }
-  } else if (z < deckStartZ) {
-    ridgeOffset = 0.016;
-    centerOffset = 0.018;
-  }
-
-  const wrapZ =
-    smoothstep(frontZ - 0.30, frontZ, z) * 0.068 -
-    smoothstep(rearZ + 0.26, rearZ, z) * 0.044;
-
-  return {
-    halfW,
-    shoulderTopY,
-    ridgeY: Math.max(minClearTop - 0.005, shoulderTopY + ridgeOffset),
-    centerTopY: Math.max(minClearTop - 0.01, shoulderTopY + centerOffset),
-    archFloorY: archCut.y,
-    inArch: archCut.inArch,
-    wrapZ,
-    frontZ,
-    rearZ,
-    cowlZ,
-    deckStartZ,
-    beltY,
-  };
-}
-
-/**
- * Builds crisp hard-surface sculpted fender arch flare lips hugging each wheel opening.
- * Separate creased geometry keeps the side doors smooth and completely eliminates pinches!
- */
-function createSculptedArchFlare(
-  radius: number,
-  lipThickness: number,
-  flareWidth: number,
-  paintMaterial: THREE.Material
-): THREE.Mesh {
-  const shape = new THREE.Shape();
-  const rIn = radius - 0.006;
-  const rOut = radius + lipThickness;
-  const startA = -0.08;
-  const endA = Math.PI + 0.08;
-  const segs = 24;
-
-  for (let i = 0; i <= segs; i++) {
-    const a = startA + (endA - startA) * (i / segs);
-    const x = Math.cos(a) * rOut;
-    const y = Math.sin(a) * rOut;
-    if (i === 0) shape.moveTo(x, y);
-    else shape.lineTo(x, y);
-  }
-  for (let i = segs; i >= 0; i--) {
-    const a = startA + (endA - startA) * (i / segs);
-    shape.lineTo(Math.cos(a) * rIn, Math.sin(a) * rIn);
-  }
-  shape.closePath();
-
-  const depth = Math.max(0.028, flareWidth);
-  const geo = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: true,
-    bevelThickness: 0.014,
-    bevelSize: 0.01,
-    bevelSegments: 2,
-    curveSegments: 24,
-  });
-  // Orient so local +X -> world +Z, extruded outward along local +Z -> world -X
-  geo.rotateY(-Math.PI / 2);
-  const creased = applyCreasedNormals(geo, 36);
-
-  const mesh = new THREE.Mesh(creased, paintMaterial);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  return mesh;
-}
-
-/**
  * Builds the crisp multi-panel lower body shell with crease-split normals and
  * clean horizontal quad front/rear bumper closures.
  */
@@ -590,64 +385,71 @@ function createCrispLowerBody(
     refBeltY = st.beltY;
 
     const w = st.halfW;
-    const isNose = smoothstep(frontZ - 0.14, frontZ, z);
-    const isTail = smoothstep(rearZ + 0.14, rearZ, z);
+    const isNose = smoothstep(frontZ - 0.18, frontZ, z);
+    const isTail = smoothstep(rearZ + 0.18, rearZ, z);
 
     const bottomEdgeY = Math.max(
       st.archFloorY,
-      rockerY + isNose * 0.042 + isTail * 0.055
+      rockerY + isNose * 0.07 + isTail * 0.065
     );
     const topY = st.shoulderTopY;
-    // Reference character-line heights stay independent of wheel arch cutouts!
-    const refH = Math.max(0.24, topY - rockerY);
+    const refH = Math.max(0.26, topY - rockerY);
 
-    const yUpperCrease = Math.max(bottomEdgeY + 0.02, topY - refH * 0.18);
-    const yMidPanel = Math.max(bottomEdgeY + 0.015, topY - refH * 0.56);
-    const yLowerRocker = Math.max(bottomEdgeY + 0.008, topY - refH * 0.84);
+    const yLowerDoor = Math.max(bottomEdgeY + 0.012, topY - refH * 0.72);
+    const yMidPanel = Math.max(bottomEdgeY + 0.018, topY - refH * 0.48);
+    const yUpperCrease = Math.max(bottomEdgeY + 0.024, topY - refH * 0.2);
+    const yShoulder = Math.max(bottomEdgeY + 0.03, topY - 0.012);
+    const hoodEdgeY = Math.max(yShoulder + 0.004, THREE.MathUtils.lerp(topY, st.ridgeY, 0.35));
 
-    // Distinct crisp automotive width steps creating defined specular character lines!
-    const lipTuck = 0.048 + st.inArch * 0.036;
-    const wBottom = Math.max(0.32, w * 0.88);
-    const wRocker = Math.max(0.36, w * 0.96);
+    const lipTuck = 0.036 + st.inArch * 0.028;
+    const wBottom = Math.max(0.34, w * 0.9);
+    const wRocker = Math.max(0.38, w * 0.97);
+    const wDoor = w * 0.995;
     const wFlank = w;
-    const wCrease = w * 0.985;
-    const wShoulder = w * 0.875;
-    const wRidge = w * 0.44;
+    const wCrease = w * 0.988;
+    const wShoulder = w * 0.942;
+    const wHoodEdge = w * 0.78;
+    const wRidge = w * 0.5;
+    const wNear = w * 0.22;
 
     const zAt = (xf: number) => z - st.wrapZ * (xf * xf);
 
     if (z === frontZ) {
-      noseFrontZ = zAt(0) + 0.03;
+      noseFrontZ = zAt(0) + 0.045;
       noseTipY = st.centerTopY;
     }
     if (z === rearZ) {
-      tailBackZ = zAt(0) - 0.022;
+      tailBackZ = zAt(0) - 0.03;
       rearTipY = st.centerTopY;
     }
 
-    // 15-point symmetric hard-surface cross-section (odd count for clean quad caps!)
     const ring: THREE.Vector3[] = [
-      new THREE.Vector3(-(wBottom - lipTuck), bottomEdgeY + 0.008, zAt(0.84)),
-      new THREE.Vector3(-wBottom, bottomEdgeY, zAt(0.92)),
-      new THREE.Vector3(-wRocker, yLowerRocker, zAt(0.96)),
-      new THREE.Vector3(-wFlank, yMidPanel, zAt(1.0)),
-      new THREE.Vector3(-wCrease, yUpperCrease, zAt(0.95)),
-      new THREE.Vector3(-wShoulder, topY, zAt(0.78)),
-      new THREE.Vector3(-wRidge, st.ridgeY, zAt(0.38)),
+      new THREE.Vector3(-(wBottom - lipTuck), bottomEdgeY + 0.01, zAt(0.8)),
+      new THREE.Vector3(-wBottom, bottomEdgeY, zAt(0.9)),
+      new THREE.Vector3(-wRocker, yLowerDoor, zAt(0.97)),
+      new THREE.Vector3(-wDoor, yMidPanel, zAt(1.0)),
+      new THREE.Vector3(-wFlank, yUpperCrease, zAt(0.99)),
+      new THREE.Vector3(-wCrease, yShoulder, zAt(0.94)),
+      new THREE.Vector3(-wShoulder, topY, zAt(0.84)),
+      new THREE.Vector3(-wHoodEdge, hoodEdgeY, zAt(0.62)),
+      new THREE.Vector3(-wRidge, st.ridgeY, zAt(0.36)),
+      new THREE.Vector3(-wNear, THREE.MathUtils.lerp(st.ridgeY, st.centerTopY, 0.55), zAt(0.14)),
       new THREE.Vector3(0, st.centerTopY, zAt(0)),
-      new THREE.Vector3(wRidge, st.ridgeY, zAt(0.38)),
-      new THREE.Vector3(wShoulder, topY, zAt(0.78)),
-      new THREE.Vector3(wCrease, yUpperCrease, zAt(0.95)),
-      new THREE.Vector3(wFlank, yMidPanel, zAt(1.0)),
-      new THREE.Vector3(wRocker, yLowerRocker, zAt(0.96)),
-      new THREE.Vector3(wBottom, bottomEdgeY, zAt(0.92)),
-      new THREE.Vector3(wBottom - lipTuck, bottomEdgeY + 0.008, zAt(0.84)),
+      new THREE.Vector3(wNear, THREE.MathUtils.lerp(st.ridgeY, st.centerTopY, 0.55), zAt(0.14)),
+      new THREE.Vector3(wRidge, st.ridgeY, zAt(0.36)),
+      new THREE.Vector3(wHoodEdge, hoodEdgeY, zAt(0.62)),
+      new THREE.Vector3(wShoulder, topY, zAt(0.84)),
+      new THREE.Vector3(wCrease, yShoulder, zAt(0.94)),
+      new THREE.Vector3(wFlank, yUpperCrease, zAt(0.99)),
+      new THREE.Vector3(wDoor, yMidPanel, zAt(1.0)),
+      new THREE.Vector3(wRocker, yLowerDoor, zAt(0.97)),
+      new THREE.Vector3(wBottom, bottomEdgeY, zAt(0.9)),
+      new THREE.Vector3(wBottom - lipTuck, bottomEdgeY + 0.01, zAt(0.8)),
     ];
     rings.push(ring);
   }
 
-  // Crease angle 30 deg splits hood/bumper/shoulder/door crisp character lines!
-  const geo = buildLoftWithQuadCaps(rings, true, true, 0.03, -0.02, 30);
+  const geo = buildLoftWithQuadCaps(rings, true, true, 0.12, -0.08, 50);
   const mesh = new THREE.Mesh(geo, paintMaterial);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
@@ -679,22 +481,16 @@ function createFramedGreenhouse(
   const cabinPaintGroup = new THREE.Group();
   const cageGroup = new THREE.Group();
 
-  const { frontAxleZ, rearAxleZ, spec } = dims;
-  const span = frontAxleZ - rearAxleZ;
   const isTouring = carConfig.bodyStyle === 'touring';
-  const isMuscle = carConfig.bodyStyle === 'muscle';
-
-  const rearBaseZ = rearAxleZ + span * spec.cabinStartRatio - 0.14;
-  const frontBaseZ = rearAxleZ + span * spec.cabinEndRatio + 0.16;
-  const cabinLen = frontBaseZ - rearBaseZ;
-
-  const roofBackZ = rearBaseZ + cabinLen * (isTouring ? 0.25 : isMuscle ? 0.31 : 0.35);
-  const roofFrontZ = frontBaseZ - cabinLen * (isTouring ? 0.27 : isMuscle ? 0.28 : 0.34);
-  const baseY = beltY - 0.024;
-  const roofY = Math.max(dims.roofY, baseY + (isTouring ? 0.44 : 0.38));
-
-  const waistHalfW = dims.lowerBodyWidth * 0.425;
-  const roofHalfW = waistHalfW * (isTouring ? 0.81 : isMuscle ? 0.79 : 0.74);
+  const layout = getGreenhouseLayout(dims, carConfig, beltY);
+  const rearBaseZ = layout.rearBaseZ;
+  const frontBaseZ = layout.frontBaseZ;
+  const roofBackZ = layout.roofBackZ;
+  const roofFrontZ = layout.roofFrontZ;
+  const baseY = layout.baseY;
+  const roofY = layout.roofY;
+  const waistHalfW = layout.waistHalfW;
+  const roofHalfW = layout.roofHalfW;
 
   // Sample exact shared greenhouse curve so glass, roof & pillars align mathematically
   const sampleCabin = (z: number) => {
@@ -734,7 +530,7 @@ function createFramedGreenhouse(
   for (let i = 0; i <= totalSteps; i++) {
     const z = THREE.MathUtils.lerp(rearBaseZ + 0.02, frontBaseZ - 0.02, i / totalSteps);
     const s = sampleCabin(z);
-    const baseAtZ = THREE.MathUtils.lerp(waistHalfW, s.hw, 0.14) - glassInsetX;
+    const baseAtZ = Math.max(s.hw, waistHalfW) - glassInsetX;
     const topHW = s.hw - glassInsetX;
     const topY = s.y - glassInsetY;
     const yMid = THREE.MathUtils.lerp(baseY, topY, 0.56);
@@ -756,6 +552,26 @@ function createFramedGreenhouse(
   glassMesh.castShadow = true;
   glassMesh.receiveShadow = true;
   glassGroup.add(glassMesh);
+
+  // Painted cowl bridging the hood shoulder to the windshield base.
+  const cowlRings: THREE.Vector3[][] = [];
+  for (let i = 0; i <= 5; i++) {
+    const z = THREE.MathUtils.lerp(frontBaseZ - 0.05, frontBaseZ + 0.16, i / 5);
+    const st = evaluateBodyStation(z, dims, carConfig);
+    const hw = Math.min(waistHalfW + 0.03, st.halfW * 0.9);
+    const y = st.centerTopY + 0.004;
+    cowlRings.push([
+      new THREE.Vector3(-hw, y - 0.01, z),
+      new THREE.Vector3(-hw * 0.62, y + 0.002, z),
+      new THREE.Vector3(0, y + 0.006, z),
+      new THREE.Vector3(hw * 0.62, y + 0.002, z),
+      new THREE.Vector3(hw, y - 0.01, z),
+    ]);
+  }
+  const cowlMesh = new THREE.Mesh(buildLoftWithQuadCaps(cowlRings, true, true, 0.008, -0.006, 40), paintMaterial);
+  cowlMesh.castShadow = true;
+  cowlMesh.receiveShadow = true;
+  cabinPaintGroup.add(cowlMesh);
 
   // 2. CRISP PAINTED ROOF PANEL (caps cleanly above glass core with overhanging side rails!)
   const roofRings: THREE.Vector3[][] = [];
@@ -1081,34 +897,10 @@ export function buildCarAssembly(
   }
 
   // -------------------------
-  // 2. CRISP MULTI-PANEL LOWER BODY + DEDICATED ARCH FLARES
+  // 2. CRISP MULTI-PANEL LOWER BODY WITH LOFTED WHEEL ARCHES
   // -------------------------
   const lower = createCrispLowerBody(dims, carConfig, paintMaterial);
   bodyGroup.add(lower.mesh);
-
-  // Dedicated crisp sculpted fender arch flares deeply embedded into the actual side width
-  for (const wp of dims.wheelPlacements) {
-    const sign = wp.isRight ? 1 : -1;
-    const station = evaluateBodyStation(wp.z, dims, carConfig);
-    const embedIn = 0.12;
-    const protrudeOut = Math.max(0.022, dims.flareOutM * 0.40);
-    const flareDepth = embedIn + protrudeOut;
-    const archLipThick = 0.024 + carConfig.fenderFlare * 0.01;
-    const flareMesh = createSculptedArchFlare(
-      dims.archRadius,
-      archLipThick,
-      flareDepth,
-      paintMaterial
-    );
-    // ExtrudeGeometry rotated Y=-PI/2 spans local X in [-flareDepth, 0]
-    const innerAnchorX = station.halfW * 0.96 - embedIn;
-    flareMesh.position.set(
-      sign > 0 ? innerAnchorX + flareDepth : -innerAnchorX,
-      wp.y,
-      wp.z
-    );
-    bodyGroup.add(flareMesh);
-  }
 
   // Flush matte side skirts tucked cleanly beneath doors between arches
   const skirtGeo = new THREE.BoxGeometry(0.05, 0.032, carConfig.wheelbaseM * 0.46);
@@ -1117,24 +909,6 @@ export function buildCarAssembly(
     skirt.position.set(side * (dims.lowerBodyWidth * 0.44), dims.rockerY + 0.016, 0);
     bodyGroup.add(skirt);
   }
-
-  // Subtle tucked lower front bumper chin edge (detailed grille & headlights come in Step 3)
-  const frontFaceZ = dims.frontAxleZ + dims.spec.frontOverhang;
-  const frontChin = new THREE.Mesh(
-    new THREE.BoxGeometry(dims.lowerBodyWidth * 0.64, 0.026, 0.08),
-    trimMaterial
-  );
-  frontChin.position.set(0, dims.rockerY + 0.028, frontFaceZ - 0.11);
-  bodyGroup.add(frontChin);
-
-  // Subtle tucked lower rear bumper valance edge (detailed diffuser & exhaust come in Step 4)
-  const rearFaceZ = dims.rearAxleZ - dims.spec.rearOverhang;
-  const rearValance = new THREE.Mesh(
-    new THREE.BoxGeometry(dims.lowerBodyWidth * 0.64, 0.028, 0.08),
-    trimMaterial
-  );
-  rearValance.position.set(0, dims.rockerY + 0.036, rearFaceZ + 0.09);
-  bodyGroup.add(rearValance);
 
   // -------------------------
   // 3. FRAMED MULTI-PIECE GREENHOUSE (ZERO z-fighting, ghost-aware!)
