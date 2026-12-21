@@ -1,0 +1,6 @@
+{
+  "name": "کارگاه لاستیک مسابقه‌ای سه‌بعدی",
+  "description": "طراحی و تست زنده لاستیک، رینگ، کالیپر ترمز و تکسچرهای پروسجرال برای ماشین مسابقه‌ی کژوال با Three.js",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
